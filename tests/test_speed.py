@@ -35,7 +35,7 @@ def test_engine_stand_runs_faster_than_real_time():
     sim.open("V-P1", "V-P2", "V-P3", "V-P4")  # GN2 purges of both feeds and the chambers
     run(1.0)
     t = np.array(times) / 0.01  # wall seconds per simulated second
-    # generous margins for slow CI machines; typical is ~0.2 mean, ~0.7 worst
+    # generous margins for slow CI machines; typical is ~0.1 mean, ~0.5 worst
     assert t.mean() < 0.5
     assert t.max() < 1.5
     assert shut == pytest.approx(0.0, abs=0.05)
@@ -73,8 +73,10 @@ def test_small_budget_keeps_the_valve_transient():
     small, forced_small = _feed_transient(12)
     assert forced_ref < 10
     assert forced_small < 300, f"{forced_small} forced steps on {_machine()}"
-    arrival = [np.argmax(p > 100 * 6894.757) for p in (ref, small)]  # liquid reaches the injector
-    assert ref[arrival[0]] > 100 * 6894.757 and small[arrival[1]] > 100 * 6894.757
+    # liquid reaches the injector: from about 17 psi to its hammer peak, then over 30 psi. The
+    # peak itself (80-110 psi at these 10 ms samples) is too narrow to time a threshold at 100
+    arrival = [np.argmax(p > 50 * 6894.757) for p in (ref, small)]
+    assert ref[arrival[0]] > 50 * 6894.757 and small[arrival[1]] > 50 * 6894.757
     assert abs(arrival[0] - arrival[1]) <= 3  # within 30 ms
     assert np.mean(small[-30:]) == pytest.approx(np.mean(ref[-30:]), rel=0.03)
 

@@ -12,9 +12,13 @@ Each step is backward Euler, solved by chord Newton iterations
 on a Jacobian ``J`` that is reused while iterations converge quickly. ``J`` is
 built by finite differences, perturbing groups of structurally independent
 states together (graph colouring) and re-evaluating only the nodes and links
-they touch. The system is solved with a banded LU after the unknowns were
-reordered with reverse Cuthill-McKee. Every Newton iterate conserves mass and
-energy exactly, because each link moves what it takes from one node into another.
+they touch; a refresh remakes only the columns around the nodes and links that
+have moved since they were made. The system is solved with a sparse LU on an
+elimination order planned when the network is built (``sparse_lu``), or with a
+banded LU with pivoting after a reverse Cuthill-McKee ordering when a sparse pivot
+cannot be trusted. Newton starts from the last step carried on when it can. Every
+Newton update conserves mass and energy exactly, because each link moves what it
+takes from one node into another.
 
 Purges: a node that a purge gas can reach as well as its own fluid also carries the
 gas's mass (the state after its others); its energy state is that of both. The two
@@ -52,6 +56,7 @@ from ..fluids.registry import (
     P_OFF,
 )
 from ..fluids.tables import N_SAT, S_PSAT
+from . import sparse_lu
 from .layout import (
     CTRL_AIR,
     CTRL_BURST,
@@ -699,9 +704,29 @@ def _line_friction(q, l_d, dia, rho, mu):
     area = 0.25 * math.pi * dia * dia
     mu = max(mu, 1e-7)
     re = abs(q) * dia / (area * mu) + 1e-9
-    aa = (2.457 * math.log(1.0 / ((7.0 / re) ** 0.9 + 0.27 * LINE_ROUGHNESS / dia))) ** 16
-    bb = (37530.0 / re) ** 16
-    f = 8.0 * ((8.0 / re) ** 12 + (aa + bb) ** -1.5) ** (1.0 / 12.0)
+    # Churchill: f = 8 ((8/Re)^12 + (A + B)^-1.5)^(1/12). The whole powers are taken by
+    # repeated squaring (a general power costs as much as the rest of a link's flow)
+    c = 8.0 / re
+    c2 = c * c
+    c4 = c2 * c2
+    lam = c4 * c4 * c4  # (8/Re)^12
+    b = 37530.0 / re
+    b = b * b
+    b = b * b
+    b = b * b
+    bb = b * b  # (37530/Re)^16
+    if bb * c4 * c4 > 1e12:
+        # laminar: B alone puts the second term under 1e-18 of the first ((A + B)^-1.5 <
+        # B^-1.5 < 1e-18 (8/Re)^12 when B (8/Re)^8 > 1e12), so f is 64/Re
+        f = 8.0 * c
+    else:
+        t = 2.457 * math.log(1.0 / (math.exp(0.9 * math.log(7.0 / re)) + 0.27 * LINE_ROUGHNESS / dia))
+        t = t * t
+        t = t * t
+        t = t * t
+        aa = t * t  # A = (2.457 ln(...))^16
+        sm = aa + bb
+        f = 8.0 * (lam + 1.0 / (sm * math.sqrt(sm))) ** (1.0 / 12.0)
     return f * l_d * q * abs(q) / (2.0 * max(rho, 1e-6) * area * area)
 
 
@@ -1067,23 +1092,118 @@ def rhs_repeat(n, x, xdot, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS):
 # Jacobian and banded solve
 
 
+# A Jacobian may be refreshed only where the network has moved since its columns were
+# last made: a node is stale once its pressure has moved by this share of itself (at
+# least P_TOL_FLOOR), its temperature by this share, or its quality or fluid share by
+# this much; a link once its flow has changed by this share or its opening by this much.
+# The columns of a stale node, of its neighbours, and of the lines between them are made
+# again; the rest are kept.
+STALE = 0.02
+STALE_FULL = 8  # partial refreshes between full ones
+
+
+@inl
+def _stale_columns(NI, LI, W, lout, st, sc, full):
+    """Mark the columns to make again (``cmask``) and the nodes that set them (``dnode``).
+    Returns how many columns are marked."""
+    col_ptr, col_rows, color_ptr, color_cols, sowner, nl_ptr, nl_idx = st
+    cmask, dnode, nref, lref = sc[14], sc[15], sc[16], sc[17]
+    nn = NI.shape[0]
+    nl = LI.shape[0]
+    n = cmask.shape[0]
+    if full:
+        for j in range(n):
+            cmask[j] = 1
+        for i in range(nn):
+            dnode[i] = 1
+        return n
+    for i in range(nn):
+        p = W[i, W_P]
+        dnode[i] = 0
+        if NI[i, N_KIND] == NODE_BOUNDARY:
+            continue
+        if (abs(p - nref[i, 0]) > STALE * max(abs(nref[i, 0]), P_TOL_FLOOR)
+                or abs(W[i, W_T] - nref[i, 1]) > STALE * max(nref[i, 1], 1.0)
+                or abs(W[i, W_X] - nref[i, 2]) > STALE or abs(W[i, W_Y] - nref[i, 3]) > STALE
+                or not math.isfinite(p)):
+            dnode[i] = 1
+    for k in range(nl):
+        q = lout[k, LO_MDOT]
+        q0 = lref[k, 0]
+        moved = abs(q - q0) > STALE * max(abs(q0), abs(q)) and abs(q - q0) > 1e-6
+        if moved or abs(lout[k, LO_OPEN] - lref[k, 1]) > STALE:
+            dnode[LI[k, L_A]] = 1
+            dnode[LI[k, L_B]] = 1
+    for i in range(nn):
+        pt = NI[i, N_PARTNER]
+        if dnode[i] == 1 and pt >= 0:
+            dnode[pt] = 1
+    # a column moves with its own node and the links at it, so with the nodes those links reach
+    cnt = 0
+    for j in range(n):
+        o = sowner[j]
+        on = 0
+        if o < 0:
+            k = -o - 1
+            on = dnode[LI[k, L_A]] | dnode[LI[k, L_B]]
+        else:
+            for i in (o, NI[o, N_PARTNER]):
+                if i < 0 or on:
+                    continue
+                if dnode[i]:
+                    on = 1
+                    break
+                for idx in range(nl_ptr[i], nl_ptr[i + 1]):
+                    k = nl_idx[idx]
+                    if dnode[LI[k, L_A]] or dnode[LI[k, L_B]]:
+                        on = 1
+                        break
+        cmask[j] = on
+        cnt += on
+    return cnt
+
+
+@inl
+def _stale_mark(NI, LI, W, lout, sc):
+    """What the columns just made were made at (see ``_stale_columns``)."""
+    dnode, nref, lref = sc[15], sc[16], sc[17]
+    for i in range(NI.shape[0]):
+        if dnode[i]:
+            nref[i, 0] = W[i, W_P]
+            nref[i, 1] = W[i, W_T]
+            nref[i, 2] = W[i, W_X]
+            nref[i, 3] = W[i, W_Y]
+    for k in range(LI.shape[0]):
+        if dnode[LI[k, L_A]] or dnode[LI[k, L_B]]:
+            lref[k, 0] = lout[k, LO_MDOT]
+            lref[k, 1] = lout[k, LO_OPEN]
+
+
 @jit
-def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals):
-    """Finite-difference Jacobian at x, right after ``rhs(x)`` filled W, FN, FV, NS.
+def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals, lout, full):
+    """Finite-difference Jacobian at x, right after ``rhs(x)`` filled W, FN, FV, NS and lout.
 
     Columns of one colour are perturbed together. Only the nodes they own (and
     their tank partners) are re-evaluated, and only the links touching those
     nodes; the change of each contribution gives the Jacobian entries, so a
-    colour costs a small fraction of a full right-hand side.
+    colour costs a small fraction of a full right-hand side. Unless ``full``, only the
+    columns where the network has moved since they were made are made again
+    (``_stale_columns``). Returns how many columns were made.
     """
     col_ptr, col_rows, color_ptr, color_cols, sowner, nl_ptr, nl_idx = st
-    xp, dfp, stn, stl, dl, ll, wsave, fnt, fvt, nst, gen, cscale = sc
+    xp, dfp, stn, stl, dl, ll, wsave, fnt, fvt, nst, gen, cscale, dpdx, pacc = sc[:14]
+    cmask = sc[14]
     n = x.shape[0]
     nw = W.shape[1]
+    made = _stale_columns(NI, LI, W, lout, st, sc, full)
+    if made == 0:
+        return 0
     for j in range(n):
         xp[j] = x[j]
         dfp[j] = 0.0
-        cscale[j] = xscale[j]
+        if cmask[j]:
+            cscale[j] = xscale[j]
+            dpdx[j] = 0.0
     ncol = color_ptr.shape[0] - 1
     for c in range(ncol):
         gen[0] += 1
@@ -1092,6 +1212,8 @@ def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals):
         nk = 0
         for q in range(color_ptr[c], color_ptr[c + 1]):
             j = color_cols[q]
+            if not cmask[j]:
+                continue
             xp[j] = x[j] + 1e-7 * max(abs(x[j]), xscale[j])
             o = sowner[j]
             if o < 0:
@@ -1113,6 +1235,8 @@ def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals):
                     ll[nk] = k
                     nk += 1
         for q in range(color_ptr[c], color_ptr[c + 1]):
+            if not cmask[color_cols[q]]:
+                continue
             o = sowner[color_cols[q]]
             if o < 0 and stl[-o - 1] != g:
                 stl[-o - 1] = g
@@ -1137,6 +1261,8 @@ def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals):
             _scatter_node(i, NI, nst, dfp, 1.0)
         for q in range(color_ptr[c], color_ptr[c + 1]):
             j = color_cols[q]
+            if not cmask[j]:
+                continue
             h = xp[j] - x[j]
             for idx in range(col_ptr[j], col_ptr[j + 1]):
                 i = col_rows[idx]
@@ -1151,6 +1277,8 @@ def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals):
                 if dl[d] == o:
                     dp = abs(W[o, W_P] - wsave[d, W_P])
                     p_ref = max(abs(wsave[d, W_P]), P_TOL_FLOOR)
+                    if math.isfinite(dp):
+                        dpdx[j] = (W[o, W_P] - wsave[d, W_P]) / h
                     if dp > 0.0 and math.isfinite(dp):
                         s_p = p_ref * abs(h) / dp
                         if s_p < cscale[j]:
@@ -1163,8 +1291,12 @@ def _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals):
                 W[i, col] = wsave[d, col]
         for q in range(color_ptr[c], color_ptr[c + 1]):
             j = color_cols[q]
+            if not cmask[j]:
+                continue
             for idx in range(col_ptr[j], col_ptr[j + 1]):
                 dfp[col_rows[idx]] = 0.0
+    _stale_mark(NI, LI, W, lout, sc)
+    return made
 
 
 @jit
@@ -1192,7 +1324,7 @@ TRACE = 1e-3  # a mixed node's fluid or gas below this share of its scale is a t
 
 
 @jit
-def _chop(xk, bvec, iperm, NI, NF, fl, xscale, W):
+def _chop(xk, bvec, NI, NF, fl, xscale, W):
     """Damp the Newton update (Appleyard-style chop).
 
     A node may not lose more than 80% of its mass in one iteration, and an update
@@ -1214,8 +1346,8 @@ def _chop(xk, bvec, iperm, NI, NF, fl, xscale, W):
         sx = NI[i, N_SX]
         gx = NI[i, N_GX]
         m0 = xk[sx]
-        dm = bvec[iperm[sx]]
-        du = bvec[iperm[sx + 1]]
+        dm = bvec[sx]
+        du = bvec[sx + 1]
         a = 1.0
         vol = NF[i, NF_VOL]
         e0 = xk[sx + 1]
@@ -1224,7 +1356,7 @@ def _chop(xk, bvec, iperm, NI, NF, fl, xscale, W):
         ug = 0.0
         if gx >= 0:
             mg0 = xk[gx]
-            dmg = bvec[iperm[gx]]
+            dmg = bvec[gx]
             if mg0 > TRACE * xscale[gx] and mg0 + dmg < 0.2 * mg0:
                 a = 0.8 * mg0 / -dmg
             if m0 > TRACE * xscale[sx] and m0 + a * dm < 0.2 * m0:
@@ -1328,7 +1460,7 @@ def _band_solve(ab, piv, b, kl, ku, n):
 
 
 @jit
-def _factor(h, NI, jvals, col_ptr, col_rows, iperm, kl, ku, ab, piv):
+def _band(h, jvals, col_ptr, col_rows, iperm, kl, ku, ab, piv):
     n = iperm.shape[0]
     ab[:, :] = 0.0
     for i in range(n):
@@ -1339,6 +1471,34 @@ def _factor(h, NI, jvals, col_ptr, col_rows, iperm, kl, ku, ab, piv):
             pi = iperm[col_rows[idx]]
             ab[pi, pj - pi + kl] -= h * jvals[idx]
     return _band_factor(ab, piv, kl, ku, n)
+
+
+@jit
+def _factor(h, jvals, st, la):
+    """Factor ``I - h J``: sparse on the planned order, or banded with partial pivoting when
+    a sparse pivot cancelled away. ``la[9][0]`` says which one holds the factors."""
+    iperm, kl, ku, ab, piv, sp, lu, lscale, y, band = la
+    if sparse_lu.factor(h, jvals, sp, lu, lscale):
+        band[0] = 0
+        return True
+    band[0] = 1
+    band[1] += 1
+    return _band(h, jvals, st[0], st[1], iperm, kl, ku, ab, piv)
+
+
+@jit
+def _solve(la, b):
+    """Solve with the factors from ``_factor``; ``b`` (by state) is overwritten with x."""
+    iperm, kl, ku, ab, piv, sp, lu, lscale, y, band = la
+    if band[0] == 0:
+        sparse_lu.solve(sp, lu, b, y)
+        return
+    n = b.shape[0]
+    for i in range(n):
+        y[iperm[i]] = b[i]
+    _band_solve(ab, piv, y, kl, ku, n)
+    for i in range(n):
+        b[i] = y[iperm[i]]
 
 
 # Newton settings for each backward-Euler step. Most steps converge in one or two
@@ -1385,13 +1545,100 @@ def _line_scales(h, NI, LI, xscale, cscale):
         cscale[lx] = s / h if math.isfinite(s) else xscale[lx]
 
 
+@inl
+def _pressure_move(bvec, NI, W, sowner, dpdx, pacc):
+    """The largest change of a node's pressure that an update makes, linearized on the
+    Jacobian, as a share of that pressure (at least P_TOL_FLOOR).
+
+    This, not the size of each state's own change, says whether a first update moved far
+    enough to need a new Jacobian: a saturated or stiff liquid node can take a large change
+    of mass and energy together at almost the same pressure (filling, or warming while it
+    flows), each of which alone would move its pressure many times over. The lines' flows
+    are left out: their own law is linear, so a big change of one is no reason either.
+    """
+    nn = NI.shape[0]
+    for i in range(nn):
+        pacc[i] = 0.0
+    for j in range(bvec.shape[0]):
+        o = sowner[j]
+        if o >= 0:
+            pacc[o] += dpdx[j] * bvec[j]
+    out = 0.0
+    for i in range(nn):
+        if NI[i, N_KIND] != NODE_BOUNDARY:
+            e = abs(pacc[i]) / max(abs(W[i, W_P]), P_TOL_FLOOR)
+            if e > out:
+                out = e
+    if not math.isfinite(out):
+        return math.inf
+    return out
+
+
+@inl
+def _guess(x, h, xk, NI, xprev, ctl):
+    """Where Newton starts: the last step carried on (x + (x - xprev)) when the last step
+    was whole and of the same length, else x.
+
+    Most steps then converge on their first update, which corrects the guess, instead of
+    taking the whole step on the first and checking it on a second. The test of
+    convergence is the same either way, and so is what is conserved: every update moves
+    what each link carries from one node into the next whatever it starts from. A guess
+    that would take a node below half its mass (or its purge gas, or a wall below half
+    its temperature) is not made.
+    """
+    n = x.shape[0]
+    if ctl[14] > 0.0 and ctl[15] == h:
+        ok = True
+        for i in range(n):
+            g = 2.0 * x[i] - xprev[i]
+            xk[i] = g
+            if x[i] > 0.0 and g < 0.5 * x[i]:
+                ok = False
+                break
+        if ok:
+            for i in range(NI.shape[0]):
+                if NI[i, N_KIND] == NODE_TANK_LIQUID:
+                    sx = NI[i, N_SX]
+                    if xk[sx] < 0.5 * x[sx]:
+                        ok = False
+            if ok:
+                return
+    for i in range(n):
+        xk[i] = x[i]
+
+
+@inl
+def _hold(x, xk):
+    for i in range(x.shape[0]):
+        xk[i] = x[i]
+
+
+@inl
+def _jac_made(ctl, full, made):
+    """Book a Jacobian refresh in ``ctl``; one that made no column changes nothing."""
+    if made == 0:
+        return
+    ctl[0] = 1.0
+    ctl[5] += 1.0
+    ctl[3] = 0.0
+    ctl[1] = -1.0
+    if full:
+        ctl[12] = 0.0
+    else:
+        ctl[12] += 1.0
+        ctl[13] = 1.0
+
+
 @jit
 def _newton(x, h, xk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
-            st, sc, iperm, kl, ku, jvals, fk, ab, piv, bvec, ctl):
+            st, sc, la, jvals, fk, bvec, ctl):
     """One backward-Euler step of size h from x into xk by damped modified Newton.
 
     ``ctl``: [jac_fresh, lu_h, iterations of last solve, jac_age, need_jac, Jacobians made, stalls,
-    argmax state, work used, work budget, banked work, this step's allowance]. Every iterate is
+    argmax state, work used, work budget, banked work, this step's allowance, partial Jacobians since
+    the last whole one, whether this step made a partial one, whether the last step can be carried
+    on, its length]; need_jac 1 asks for a refresh, 2 for
+    a whole Jacobian. Every iterate is
     a whole (possibly uniformly damped) Newton update, so each flux's mass and energy leave one
     node and enter the next: any iterate conserves like a converged one and is safe to force
     when the budget runs out.
@@ -1402,21 +1649,20 @@ def _newton(x, h, xk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
     cscale = sc[11]
     sowner = st[4]
     if ctl[4] > 0.0:
-        ctl[8] += JAC_COST + 1.0
+        # a partial refresh unless a full one was asked for (ctl[4] = 2), or this step
+        # already made one, or it is time for a full one
+        full = ctl[4] > 1.5 or ctl[13] > 0.0 or ctl[12] >= STALE_FULL
         rhs(x, fk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS)
-        _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals)
-        ctl[0] = 1.0
-        ctl[5] += 1.0
-        ctl[3] = 0.0
+        made = _jacobian(x, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals, lout, full)
+        ctl[8] += 1.0 + JAC_COST * made / n
+        _jac_made(ctl, full, made)
         ctl[4] = 0.0
-        ctl[1] = -1.0
     _line_scales(h, NI, LI, xscale, cscale)
     if ctl[1] != h:
-        if not _factor(h, NI, jvals, st[0], st[1], iperm, kl, ku, ab, piv):
+        if not _factor(h, jvals, st, la):
             return False
         ctl[1] = h
-    for i in range(n):
-        xk[i] = x[i]
+    _guess(x, h, xk, NI, sc[18], ctl)
     err_prev = 1e30
     damp = 1.0
     limit = NEWTON_MAX
@@ -1425,24 +1671,28 @@ def _newton(x, h, xk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
     while it < limit:
         ctl[8] += 1.0
         if ctl[8] > ctl[11]:
+            if it == 0:
+                _hold(x, xk)  # a guess is not an update: it need not conserve
             return False
         rhs(xk, fk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS)
         for i in range(n):
-            bvec[iperm[i]] = -(xk[i] - x[i] - h * fk[i])
-        _band_solve(ab, piv, bvec, kl, ku, n)
+            bvec[i] = -(xk[i] - x[i] - h * fk[i])
+        _solve(la, bvec)
         for i in range(n):
             if not math.isfinite(bvec[i]):
+                if it == 0:
+                    _hold(x, xk)
                 return False  # before touching xk, so it is never left half-updated
         # the size of the full update measures how Newton converges, before any chop
         raw = 0.0
-        raw_nodes = 0.0  # without the lines' flows: their own law is linear, so a big change
-        for i in range(n):  # of one is no reason for a new Jacobian
-            e = abs(bvec[iperm[i]]) / cscale[i]
+        for i in range(n):
+            e = abs(bvec[i]) / cscale[i]
             if e > raw:
                 raw = e
-            if e > raw_nodes and sowner[i] >= 0:
-                raw_nodes = e
-        chopped = _chop(xk, bvec, iperm, NI, NF, fl, xscale, W)
+        raw_nodes = 0.0
+        if it == 0:
+            raw_nodes = _pressure_move(bvec, NI, W, sowner, sc[12], sc[13])
+        chopped = _chop(xk, bvec, NI, NF, fl, xscale, W)
         if it >= 1 and raw >= ACCEPT_TOL:
             if raw > 0.9 * err_prev:
                 # the update is not shrinking: Newton is circling a switch (a check
@@ -1465,7 +1715,7 @@ def _newton(x, h, xk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
                 bvec[i] *= damp
         err = 0.0
         for i in range(n):
-            d = bvec[iperm[i]]
+            d = bvec[i]
             xk[i] += d
             e = abs(d) / cscale[i]
             if e > err:
@@ -1482,15 +1732,18 @@ def _newton(x, h, xk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
             break
         if it + 1 < limit and ((it == 0 and raw_nodes > NEWTON_REJAC) or (it >= 1 and _slow(raw, err_prev))):
             # a huge first update, or slow convergence: re-linearize at the current iterate
-            ctl[8] += JAC_COST + 1.0
+            full = ctl[13] > 0.0 or ctl[12] >= STALE_FULL
             rhs(xk, fk, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS)
-            _jacobian(xk, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals)
+            made = _jacobian(xk, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals, lout, full)
+            if made == 0:  # nothing moved: the stale part is somewhere the test misses
+                made = _jacobian(xk, NI, NF, LI, LF, LV, fl, W, FN, FV, NS, xscale, st, sc, jvals, lout, True)
+                full = True
+            ctl[8] += 1.0 + JAC_COST * made / n
+            _jac_made(ctl, full, made)
             _line_scales(h, NI, LI, xscale, cscale)
-            ctl[0] = 1.0
-            ctl[5] += 1.0
-            ctl[3] = 0.0
-            if not _factor(h, NI, jvals, st[0], st[1], iperm, kl, ku, ab, piv):
+            if not _factor(h, jvals, st, la):
                 return False
+            ctl[1] = h
         err_prev = raw
         it += 1
     if not converged:
@@ -1601,8 +1854,8 @@ def _actuate(k, dt, NI, NF, LI, LF, LV, W, fl):
 
 @jit
 def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
-            xscale, st, sc, iperm, kl, ku,
-            jvals, fk, ab, piv, bvec, xnew, ctl, stats, hist_p, hist_t, hist_m, hist_every):
+            xscale, st, sc, la,
+            jvals, fk, bvec, xnew, ctl, stats, hist_p, hist_t, hist_m, hist_every):
     """Advance ``n_steps`` fixed steps of ``dt``.
 
     A step whose Newton iteration does not converge is retried as smaller
@@ -1614,7 +1867,7 @@ def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
     conserves mass and energy like a converged one), otherwise the state is held
     for the rest of the step. ``stats`` accumulates [sub-steps,
     Newton iterations, Jacobians, failed sub-steps, forced steps, steps taken
-    without converging]. History rows are written every ``hist_every`` steps.
+    without converging, steps whose state was held]. History rows are written every ``hist_every`` steps.
     """
     nl = LI.shape[0]
     hrow = 0
@@ -1675,8 +1928,9 @@ def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
                 LV[k, V_POS] += d
         ctl[3] += 1.0
         if ctl[3] >= JAC_MAX_AGE or ctl[2] > 3:
-            ctl[4] = 1.0
+            ctl[4] = max(ctl[4], 1.0)
         ctl[0] = 0.0
+        ctl[13] = 0.0
         remaining = dt
         h = dt
         ctl[8] = 0.0
@@ -1686,7 +1940,7 @@ def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
         while remaining > 1e-15:
             h = min(h, remaining)
             ok = _newton(x, h, xnew, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
-                         st, sc, iperm, kl, ku, jvals, fk, ab, piv, bvec, ctl)
+                         st, sc, la, jvals, fk, bvec, ctl)
             stats[1] += ctl[2]
             stats[2] += ctl[5]
             ctl[5] = 0.0
@@ -1694,13 +1948,14 @@ def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
                 stats[3] += 1.0
                 if h > dt * MIN_SUBSTEP and ctl[8] < ctl[11]:
                     h *= 0.5
-                    if ctl[0] == 0.0:  # retry on a fresh Jacobian unless this step already made one
-                        ctl[4] = 1.0
+                    if ctl[0] == 0.0:  # retry on a fresh, whole Jacobian unless this step already made one
+                        ctl[4] = 2.0
                     continue
                 # out of budget: take the iterate if it is physical, else hold. The
                 # Jacobian is kept: a forced step must not make the next one pay for
                 # a new Jacobian too, or a small budget never catches up
                 stats[4] += 1.0
+                ctl[14] = 0.0
                 if h < remaining:
                     # the failed try was a short sub-step: force one over all the time
                     # left instead, or the rest of the step is lost and a node that keeps
@@ -1709,7 +1964,7 @@ def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
                     ctl[4] = 0.0  # on the Jacobian it has
                     ctl[11] = ctl[8] + FORCE_WORK
                     _newton(x, h, xnew, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS, xscale,
-                            st, sc, iperm, kl, ku, jvals, fk, ab, piv, bvec, ctl)
+                            st, sc, la, jvals, fk, bvec, ctl)
                     stats[1] += ctl[2]
                 if _physical(xnew, NI):
                     for i in range(x.shape[0]):
@@ -1717,19 +1972,28 @@ def advance(x, n_steps, dt, NI, NF, LI, LF, LV, fl, W, nout, lout, FN, FV, NS,
                     _keep_split(NI, W)
                 else:
                     held = True
+                    stats[6] += 1.0
                 break
             if not _physical(xnew, NI):  # converged onto a non-physical state: retry smaller
                 stats[3] += 1.0
                 if h > dt * MIN_SUBSTEP and ctl[8] < ctl[11]:
                     h *= 0.5
                     if ctl[0] == 0.0:
-                        ctl[4] = 1.0
+                        ctl[4] = 2.0
                     continue
                 stats[4] += 1.0
+                ctl[14] = 0.0
                 held = True
+                stats[6] += 1.0
                 break
+            # a whole step taken at once can be carried on by the next one (_guess)
+            whole = h == remaining
+            xprev = sc[18]
             for i in range(x.shape[0]):
+                xprev[i] = x[i]
                 x[i] = xnew[i]
+            ctl[14] = 1.0 if whole else 0.0
+            ctl[15] = h
             _keep_split(NI, W)
             stats[5] += ctl[6]
             ctl[6] = 0.0

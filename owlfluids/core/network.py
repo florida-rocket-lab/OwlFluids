@@ -38,6 +38,7 @@ from ..fluids.registry import (
 )
 from ..io.system import System
 from . import layout as L
+from . import sparse_lu
 
 LINE_DIAMETER_MIN = 0.0046  # m, the bore of 1/4 in tubing: the smallest line "auto" sizes
 GAS_TRACE = 1e-6  # least gas partial pressure (as a share of the total) a liquid node starts its solve from
@@ -117,6 +118,7 @@ class Network:
     color_ptr: np.ndarray = field(repr=False, default=None)
     color_cols: np.ndarray = field(repr=False, default=None)
     iperm: np.ndarray = field(repr=False, default=None)
+    sparse: sparse_lu.SparsePlan = field(repr=False, default=None)
     sowner: np.ndarray = field(repr=False, default=None)
     nl_ptr: np.ndarray = field(repr=False, default=None)
     nl_idx: np.ndarray = field(repr=False, default=None)
@@ -1202,7 +1204,8 @@ def _mixed_init(fs: FluidSet, f: int, g: int, vol: float, p0: float, t0: float, 
 
 
 def _structure(net: Network) -> None:
-    """Jacobian sparsity (CSC), column colouring and a band-narrowing order."""
+    """Jacobian sparsity (CSC), column colouring, the sparse LU's elimination plan and, for
+    when a sparse pivot cannot be trusted, a band-narrowing order."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import reverse_cuthill_mckee
 
@@ -1273,6 +1276,7 @@ def _structure(net: Network) -> None:
     net.iperm = iperm
     bw = int(np.max(np.abs(iperm[rows] - iperm[cols]))) if len(rows) else 0
     net.kl = net.ku = bw
+    net.sparse = sparse_lu.plan(n, net.col_ptr, net.col_rows)
 
     # owner node of each state and the links at each node, for the incremental Jacobian
     # (a line's flow state belongs to the line: -1 - its link)

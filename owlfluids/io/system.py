@@ -47,6 +47,10 @@ DEFAULT_SETTINGS = {
     "fluid_models": {},
     "sensor_noise": "realistic",  # realistic: noise and lag by sensor type and state; off: exact values
     "noise_seed": 0,  # the same seed gives the same noise run to run
+    # work each step may spend, in right-hand-side evaluations. "auto": timed on this computer
+    # when the simulation starts, so a hard transient cannot fall behind real time; a number
+    # (e.g. 40) makes a run come out the same on every computer, for automated tests
+    "step_budget": "auto",
 }
 
 # Drawing-only line types from before lines were removed. A file that still has them

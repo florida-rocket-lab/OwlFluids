@@ -50,7 +50,7 @@ def cmd_run(args) -> int:
     from .sim.realtime import Runner
     from .sim.simulation import Simulation
 
-    sim = Simulation(_load(args.system))
+    sim = Simulation(_load(args.system), step_budget=args.step_budget)
     runner = Runner(sim, rate=args.rate)
     log = open_logger(args.log, runner, args.log_interval) if args.log else None
     last = [-1e9]
@@ -154,7 +154,7 @@ def cmd_console(args) -> int:
     from .sim.realtime import Runner
     from .sim.simulation import Simulation
 
-    sim = Simulation(_load(args.system))
+    sim = Simulation(_load(args.system), step_budget=args.step_budget)
     runner = Runner(sim)
     driver = _start_driver(args, runner)
     runner.start()
@@ -375,6 +375,9 @@ def main(argv: list[str] | None = None) -> int:
                         "file with a synnax: section, e.g. the host and login) overrides it")
     p.add_argument("--synnax-mode", choices=["hootl", "hitl"],
                    help="override the file's mode: hootl fakes valve states, hitl reads them from hardware")
+    p.add_argument("--step-budget", type=float, metavar="N",
+                   help="work each step may spend (overrides the system's step_budget setting): a fixed "
+                        "number makes runs repeatable from computer to computer; default: timed on this one")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("console", help="run in real time with typed valve commands")
@@ -384,6 +387,9 @@ def main(argv: list[str] | None = None) -> int:
                         "file with a synnax: section, e.g. the host and login) overrides it")
     p.add_argument("--synnax-mode", choices=["hootl", "hitl"],
                    help="override the file's mode: hootl fakes valve states, hitl reads them from hardware")
+    p.add_argument("--step-budget", type=float, metavar="N",
+                   help="work each step may spend (overrides the system's step_budget setting): a fixed "
+                        "number makes runs repeatable from computer to computer; default: timed on this one")
     p.set_defaults(fn=cmd_console)
 
     p = sub.add_parser("check", help="build a system and print a summary")

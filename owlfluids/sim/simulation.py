@@ -26,6 +26,7 @@ from ..fluids import props
 from ..io.system import OLD_TANK_PORT, TANK_PORTS, System, tank_side_port
 from . import sensors as sensor_model
 
+HELD_NOTICE = 0.05  # s of held steps before the simulation says it has stopped advancing
 MIN_BUDGET = 8.0  # smallest work per step: one Jacobian and two Newton iterations
 
 SENSOR_TYPES = ("pressure", "temperature", "mass_flow", "valve_position", "quality", "density", "mass",
@@ -35,11 +36,15 @@ PART_SENSORS = ("level", "mass", "valve_position", "wall_temperature")  # see co
 
 class Simulation:
     def __init__(self, system: System, seed: int | None = None, step_budget: float | None = None):
-        """``step_budget``: work per step in right-hand-side evaluations; by default it is
-        timed on this machine (see ``_step_budget``). Give a number for runs that must
-        come out the same on every machine. ``seed``: sensor noise seed (default: the
+        """``step_budget``: work per step in right-hand-side evaluations; by default the
+        system's ``step_budget`` setting, and when that is "auto" it is timed on this machine
+        (see ``_step_budget``). Give a number for runs that must come out the same on every
+        machine. ``seed``: sensor noise seed (default: the
         system's ``noise_seed`` setting); every reset restarts the same noise."""
         self.system = system
+        if step_budget is None:
+            setting = str(system.setting("step_budget")).strip().lower()
+            step_budget = None if setting in ("auto", "", "none") else float(setting)
         self._fixed_budget = step_budget
         self.net: Network = build_network(system)
         self.dt = self.net.dt
@@ -75,9 +80,15 @@ class Simulation:
         self.sc = (np.zeros(n), np.zeros(n), np.zeros(nn, dtype=np.int64), np.zeros(nl, dtype=np.int64),
                    np.zeros(nn, dtype=np.int64), np.zeros(nl, dtype=np.int64), np.zeros((nn, kernel.N_W)),
                    np.zeros(4, dtype=np.int64), np.zeros(kernel.N_FV), np.zeros(3), np.zeros(1, dtype=np.int64),
-                   net.xscale.copy())
-        self.ab = np.zeros((n, 2 * net.kl + net.ku + 1))
-        self.piv = np.zeros(n, dtype=np.int64)
+                   net.xscale.copy(), np.zeros(n), np.zeros(nn),
+                   np.zeros(n, dtype=np.int64), np.zeros(nn, dtype=np.int64), np.zeros((nn, 4)), np.zeros((nl, 2)),
+                   np.zeros(n))
+        # linear algebra: the banded fallback's order, band and pivots, then the sparse LU's
+        # plan, factors and scratch, and which of the two holds the factors (and how often
+        # the banded one had to)
+        self.la = (net.iperm, net.kl, net.ku, np.zeros((n, 2 * net.kl + net.ku + 1)), np.zeros(n, dtype=np.int64),
+                   net.sparse.arrays(), np.zeros(net.sparse.nnz), np.zeros(n), np.zeros(n),
+                   np.zeros(2, dtype=np.int64))
         self.bvec = np.zeros(n)
         self.xnew = np.zeros(n)
         self._empty_h = np.zeros((0, max(nn, 1)))
@@ -140,11 +151,13 @@ class Simulation:
         self.t = 0.0
         self._t_goal = 0.0
         self.steps = 0
-        self.ctl = np.zeros(12)
+        self.ctl = np.zeros(16)
         self.ctl[1] = -1.0
-        self.ctl[4] = 1.0
+        self.ctl[4] = 2.0  # a whole Jacobian to start
         self.ctl[9] = self.step_budget
-        self.stats = np.zeros(6)
+        self.stats = np.zeros(7)
+        self._held_since = None  # when the solver started holding the state, while it does
+        self._held_said = False
         self.notices: list[str] = []  # physics the model cannot represent, newest last
         if getattr(self, "_slow_note", None):
             self.notices.append(self._slow_note)
@@ -197,9 +210,10 @@ class Simulation:
 
     def _advance(self, n: int) -> None:
         net = self.net
+        held0 = self.stats[6]
         kernel.advance(self.x, n, self.dt, net.NI, self.NF, net.LI, self.LF, self.LV, self.fl, self.W,
                        self.nout, self.lout, self.FN, self.FV, self.NS, net.xscale, self.st, self.sc,
-                       net.iperm, net.kl, net.ku, self.jvals, self.f0, self.ab, self.piv, self.bvec, self.xnew,
+                       self.la, self.jvals, self.f0, self.bvec, self.xnew,
                        self.ctl, self.stats,
                        self._empty_h, self._empty_h, self._empty_l, 0)
         self.t = (self.steps + n) * self.dt
@@ -212,22 +226,44 @@ class Simulation:
                                     "pressure".format(self.t))
             self._limited |= hot
         if n:
+            self._check_held(n, held0)
             mdot = self.lout[:, L.LO_MDOT]
             for st in self._sensors.values():
                 flow = sensor_model.flow_factor(float(np.abs(mdot[st.links]).sum()) / 2) if len(st.links) else 0.0
                 if st.update(self._raw(st), n * self.dt, self.t, flow):
                     self._sample_noise(st)
 
+    def _check_held(self, n: int, held0: float) -> None:
+        """Say so when the solver stops moving: a step it can neither converge nor force onto a
+        physical state is held, and a run of them freezes every value while time runs on. An
+        automated test would otherwise read the flat lines as a steady state."""
+        held = self.stats[6] - held0
+        if held >= 0.5 * n:
+            if self._held_since is None:
+                self._held_since = self.t - n * self.dt
+            elif self.t - self._held_since >= HELD_NOTICE and not self._held_said:
+                self._held_said = True
+                self.notices.append(f"the solver has not been able to advance the state since "
+                                    f"t = {self._held_since:.3f} s: every value is frozen since then and is not "
+                                    "a result (see solver_stats()['held_steps'])")
+        elif held == 0:
+            if self._held_said:
+                self.notices.append(f"the solver is advancing again at t = {self.t:.3f} s, after holding the state "
+                                    f"from t = {self._held_since:.3f} s")
+            self._held_since = None
+            self._held_said = False
+
     @property
     def substeps(self) -> int:
         return int(self.stats[0])
 
     def solver_stats(self) -> dict:
-        """Counters since reset: sub-steps, Newton iterations, Jacobians, failed and forced steps."""
+        """Counters since reset: sub-steps, Newton iterations, Jacobians, failed and forced steps, steps
+        taken without converging, and steps whose state was held (not advanced at all)."""
         s = self.stats
         return {"steps": self.steps, "substeps": int(s[0]), "newton_iterations": int(s[1]),
                 "jacobians": int(s[2]), "failed_substeps": int(s[3]), "forced_steps": int(s[4]),
-                "unconverged": int(s[5])}
+                "unconverged": int(s[5]), "held_steps": int(s[6])}
 
     # ------------------------------------------------------------------ commands
     def valves(self) -> list[str]:

@@ -5,8 +5,8 @@ Build a system from tanks, tubing, fittings, valves, regulators and orifices, se
 starting conditions, and run it against the wall clock while you (or a sequence,
 or Synnax) open and close valves.
 
-- **Real time first.** A 60-component LOX/ethanol stand takes about 0.03–0.05 ms
-  per 1 ms step in steady operation and about 0.1 ms during valve transients and
+- **Real time first.** A 60-component LOX/ethanol stand takes about 0.02–0.03 ms
+  per 1 ms step in steady operation and about 0.05 ms during valve transients and
   purges on a desktop CPU, and every step has a work budget, timed on your machine at start-up,
   so hard transients (LOX hitting a warm line) can't stall the clock. A slower CPU
   gets more forced steps instead of falling behind; if a machine is too slow even
@@ -411,7 +411,11 @@ the 60-component stand, purges included.
 - Two-phase flow is homogeneous equilibrium. Violent events (LOX into a warm line,
   geysering) are stable and conserve mass and energy but are not resolved in
   detail; the status bar counts "forced steps" when a step used its whole budget.
-  For runs that must match across machines, pass `Simulation(system, step_budget=200)`.
+  For runs that must match across machines (automated tests), fix the budget: `step_budget: 40`
+  under the system file's `settings:`, `--step-budget 40` on `owlfluids run`, or
+  `Simulation(system, step_budget=40)`. A machine too slow for that budget runs behind the
+  clock instead of forcing steps. If the solver ever cannot advance at all, the state is held
+  and the simulation says so in its notices (and `solver_stats()["held_steps"]` counts it).
 - Property tables blend pressure within about one grid cell of saturated liquid,
   so a saturated tank filled above ~98 % can read a few percent high (up to ~13 % at
   99 %). States within a kelvin or so of the critical point are also approximate.
