@@ -12,7 +12,7 @@ This guide is also in the app: **Help > Quick start guide** (F1).
 ## 1. Install and update
 
 1. Download `OwlFluids-Setup-<version>.exe` from the
-   [latest release](https://github.com/EchoAlpha228/OwlFluids/releases/latest).
+   [latest release](https://github.com/florida-rocket-lab/OwlFluids/releases/latest).
 2. Run it. It installs for your user only (no admin prompt) into
    `%LOCALAPPDATA%\Programs\OwlFluids`. If Windows SmartScreen says it protected
    your PC, click **More info**, then **Run anyway**: the installer isn't
@@ -103,10 +103,10 @@ still (PAUSED) while you pan and zoom, and press it again to follow.
 - **Names:** new parts are named commodity letter, part letter, number: `OV-1` is
   the first oxidizer valve, `FT-1` a fuel tank, `HR-1` a helium regulator, and
   line sensors add their tag (`OPT-1`). Commodities are O oxidizer, F fuel, H
-  helium, N nitrogen, A air, W water, and X until a fluid reaches the part. Parts
-  are V valve, M manual valve, C check valve, R regulator, T tank, RV relief
-  valve, O orifice and P air pump. **F2** or a double-click renames a part or
-  sensor.
+  helium, N nitrogen, A air, C carbon dioxide, W water, and X until a fluid
+  reaches the part. Parts are V valve, M manual valve, C check valve, R
+  regulator, T tank, RV relief valve, BD burst disk, O orifice and P air pump.
+  **F2** or a double-click renames a part or sensor.
 - **Edit > Settings…** (Ctrl+,) holds the time step, ambient conditions, the
   property backend and the sensor noise switch.
 
@@ -202,7 +202,8 @@ Still in **Run > Synnax setup…**:
    **create channels** and **version mismatch** can usually stay as they are.
 3. The **Sensors** and **Valves** tables list every sensor and automated valve
    with its default channel: a sensor's id in lower case (`PT-TK` to `pt_tk`),
-   and `<valve>_cmd` / `<valve>_state` for valves. Type over a name to use the
+   and `<valve>_cmd` / `<valve>_state` for valves, with dashes as underscores
+   (`V-M` to `v_m_cmd` / `v_m_state`). Type over a name to use the
    stand's real channel, or untick a row to leave that part out. A blank name or
    two parts on one channel turns red. The line under the tables says what will
    be written and read.
@@ -222,8 +223,8 @@ as `examples\synnax.yaml`, and **Save file…** writes one for the command line.
 4. In Synnax Desktop or the Console, plot `pt_tk`, `pt_inj`, `tc_inj` (°F),
    `fm_lox` and `ll_lox` (%) against `owl_time`. Tank pressure sits near 300 psi
    with a little noise.
-5. Write 1 to `mpv_cmd` (a valve symbol on `mpv_cmd` / `mpv_state` in a
-   schematic is easiest). `mpv_state` goes to 1, `fm_lox` jumps, `pt_inj` rises
+5. Write 1 to `v_m_cmd` (a valve symbol on `v_m_cmd` / `v_m_state` in a
+   schematic is easiest). `v_m_state` goes to 1, `fm_lox` jumps, `pt_inj` rises
    and `ll_lox` starts falling. Write 0 to close it.
 
 Clicking a valve in OwlFluids still works while connected; the next Synnax write
@@ -297,7 +298,9 @@ realistic signals.
 
 An example name works anywhere a file does (`owlfluids run lox-feed --synnax examples\synnax.yaml`).
 `--synnax-mode hitl` overrides the mode, `--duration 60` stops after 60
-simulated seconds, and `--log run.csv` keeps a local copy. For Synnax Desktop on
+simulated seconds, and `--log run.csv` keeps a local copy. For automated tests
+that must give the same result on every computer, add `--step-budget 40` (or
+`step_budget: 40` under the system file's `settings:`). For Synnax Desktop on
 the command line, set `desktop: true` in the `synnax:` section.
 
 ### The synnax: section
@@ -367,4 +370,4 @@ an older Core, a maintainer can run **Actions > Release > Run workflow** with it
 `synnax_version` (for example `0.60.*`) and install that build.
 
 More detail on every part, fluid and setting is in `README.md` in the
-[repository](https://github.com/EchoAlpha228/OwlFluids).
+[repository](https://github.com/florida-rocket-lab/OwlFluids).

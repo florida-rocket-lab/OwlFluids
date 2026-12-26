@@ -36,7 +36,7 @@ building a system and connecting to Synnax (Synnax Desktop included). It is also
 ### Installer
 
 Download `OwlFluids-Setup-<version>.exe` from the repository's
-[Releases](https://github.com/EchoAlpha228/OwlFluids/releases) and run it. It
+[Releases](https://github.com/florida-rocket-lab/OwlFluids/releases) and run it. It
 installs for your user only (no admin prompt) into `%LOCALAPPDATA%\Programs\OwlFluids`
 with its own Python, the Synnax client and prebuilt property tables, adds Start
 menu entries, and puts `owlfluids` on your PATH for new terminals. Windows may
