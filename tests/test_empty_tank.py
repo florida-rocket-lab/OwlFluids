@@ -141,3 +141,39 @@ def test_an_empty_water_tank_fills_under_its_air():
     sim.run(10.0)
     assert 0.05 < sim._level("TK") < 0.9  # water collects; the trapped air compresses
     assert sim.pressure("TK.top") > 1.05 * 101325.0
+
+
+@pytest.mark.slow
+def test_an_empty_co2_tank_fills_near_equilibrium():
+    """CO2 has no liquid at 1 atm, so an empty CO2 tank's liquid used to be held at a density
+    from below the triple point (1285 kg/m3), and the vapor flashing off a bottom fill went
+    to the ullage past the cold pool: the tank ran about 250 psi above the pressure its mass
+    and energy hold, and a fill from a CO2 bottle stopped about 3x too soon (test data)."""
+    import owlfluids.core.layout as L
+
+    s = System("co2 fill")
+    s.settings["sensor_noise"] = "off"
+    s.add("OT", "tank", fluid="co2", volume="49.8 L", temperature="70 F", fill=0.85)
+    s.add("FV", "valve", cv=0.69, actuator="solenoid")
+    s.add("RT", "tank", fluid="co2", volume="33.35 L", diameter="7.928 in", temperature="70 F",
+          pressure="1 atm", fill=0)
+    s.connect("OT.bottom", "FV.in", length="1 m", diameter="0.3 in")
+    s.connect("FV.out", "RT.bottom", length="1 m", diameter="0.3 in")
+    sim = Simulation(s)
+    net = sim.net
+    ull, liq = net.comp_nodes["RT"]
+    assert net.NF[liq, L.NF_RHOREF] < CP.PropsSI("D", "T", CP.PropsSI("Ttriple", "CO2"), "Q", 0, "CO2")
+    # the tables' energy reference, from the bottle's saturated liquid
+    b = sim.node("OT.bottom")
+    sx = net.NI[b, L.N_SX]
+    off = sim.x[sx + 1] / sim.x[sx] - CP.PropsSI("U", "T", sim.temperature("OT.bottom"), "Q", 0, "CO2")
+    sim.open("FV")
+    sim.run(15.0)
+    m = u = 0.0
+    for k in (ull, liq):
+        sx = net.NI[k, L.N_SX]
+        m += sim.x[sx]
+        u += sim.x[sx + 1]
+    p_eq = CP.PropsSI("P", "D", m / 0.03335, "U", u / m - off, "CO2")
+    assert m > 3.0
+    assert sim.pressure("RT") == pytest.approx(p_eq, rel=0.15)

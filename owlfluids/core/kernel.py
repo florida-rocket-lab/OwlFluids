@@ -570,10 +570,18 @@ def _deliver(dn, sp, q, h, t, NI, NF, W, fl, fn, fv, slot):
                 hl, hv = saturation(sp, tsat(sp, p_t, sat, satg), model, par, sat, satg)[3:5]
                 xv = _soft_ramp((h - hl) / max(hv - hl, 1e3)) - _soft_ramp((h - hl) / max(hv - hl, 1e3) - 1.0)
                 if xv > 0.0:
-                    fv[3 * slot + 6] += xv * q
-                    fv[3 * slot + 7] += q * h - (1.0 - xv) * q * hl
-                    q *= 1.0 - xv
-                    h = hl
+                    # a pool colder than the tank's saturation line condenses the flash
+                    # vapor bubbling up through it (a bottom fill of a subcooled pool),
+                    # fully once its vapor pressure is 5 % under the tank's; its warming
+                    # brings it back to the line, where the vapor reaches the ullage again
+                    ps_pool = saturation(sp, W[dn, W_T], model, par, sat, satg)[0]
+                    cap = W[dn, W_S] * _smooth01((p_t - ps_pool) / (0.05 * p_t))
+                    e_v = (1.0 - cap) * (q * h - (1.0 - xv) * q * hl)
+                    q_l = q * (1.0 - (1.0 - cap) * xv)
+                    fv[3 * slot + 6] += (1.0 - cap) * xv * q
+                    fv[3 * slot + 7] += e_v
+                    h = (q * h - e_v) / max(q_l, 1e-12)
+                    q = q_l
         if sp == NI[dn, N_FLUID]:
             # the incoming liquid pushes the ullage gas up
             w = W[pd, W_P] * q / NF[dn, NF_RHOREF]
