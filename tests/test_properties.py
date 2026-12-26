@@ -80,3 +80,27 @@ def test_co2_names_colour_and_commodity():
     from owlfluids.app.theme import FLUID_COLOURS
 
     assert FLUID_COLOURS["co2"] not in {v for k, v in FLUID_COLOURS.items() if k != "co2"}
+
+
+@pytest.mark.slow
+def test_co2_below_its_triple_point_is_dry_ice_and_vapor():
+    """Below 75 psia CO2 is solid and vapor on the sublimation curve: 1 atm sits at -78.5 C,
+    and taking energy out keeps lowering the pressure instead of stopping at a floor."""
+    fs = FluidSet(["co2"], ["table"])
+    arrs = fs.arrays()[:7]
+    st = CP.AbstractState("HEOS", "CarbonDioxide")
+    # saturated liquid at 20 C let down to 1 atm at constant enthalpy, held at a vent's density
+    st.update(CP.QT_INPUTS, 0.0, 293.15)
+    h0 = st.hmass()
+    rho = 3.5
+    u = h0 - 101325.0 / rho
+    p, t, x, *_ = props.state(0, rho, u, *arrs)
+    assert 0.0 < x < 1.0
+    assert 190.0 < t < 200.0
+    # on the sublimation curve (Span & Wagner): 1 atm at 194.7 K
+    th = 1.0 - t / 216.592
+    p_sub = 517950.0 * np.exp(216.592 / t * (-14.740846 * th + 2.4327015 * th ** 1.9 - 5.3061778 * th ** 2.9))
+    assert p == pytest.approx(p_sub, rel=0.03)
+    ps = [props.state(0, 50.0, u - du, *arrs)[0] for du in np.linspace(0.0, 3e5, 16)]
+    assert np.all(np.diff(ps) < 0.0)
+    assert ps[-1] < 0.5 * st.p_triple()

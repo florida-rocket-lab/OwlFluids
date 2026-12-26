@@ -389,12 +389,11 @@ the 60-component stand, purges included.
 
 ## Limits worth knowing
 
-- No solids. Carbon dioxide's liquid ends at its triple point (75 psia, -57 C), and
-  the tables stop there, so liquid CO2 flashing below 75 psia (a vent line, the
-  last stretch before the atmosphere) stays a cold liquid-vapor mix instead of
-  dry ice snow and vapor. Flows and pressures stay close; temperatures there read
-  colder than real snow (about -100 C at 2 bar, where dry ice sits at -70 C).
-  Tanks, bottles and lines above 75 psia are unaffected.
+- Dry ice is approximate. Below its triple point (75 psia, -57 C) carbon dioxide is
+  solid and vapor on the sublimation curve, so a vented CO2 tank holds at 60 psig
+  while its liquid freezes, then falls to the atmosphere at -78.5 C with dry ice left
+  in it. The solid takes the liquid's triple-point density (real dry ice is about
+  30 % denser) and flows like a liquid, and nothing is colder than -133 C.
 - One fluid per connected line, plus one purge gas (separate propellants with a
   tank). A purge gas is an ideal gas with constant heat
   capacity and does not dissolve in the liquid. In LOX, nitrous, LN2 and methane

@@ -612,7 +612,15 @@ class NetworkBuilder:
         if t < ts - 0.05:
             raise BuildError(f"{n.owner}: {n.fluid} gas at {t:.1f} K would be liquid at its pressure (it boils at "
                              f"{ts:.1f} K); give it a warmer temperature, or a fill for a tank of liquid")
-        n.init = ("tank_liquid", p, ts, 0.0)
+        # the liquid collects at its boiling point, unless that is below the triple point
+        # (CO2 at 1 atm has no liquid): then it can only collect once the tank is pressed
+        # above it, as a fill from a warm supply does, so its density is taken at the
+        # tank's own temperature instead of an extrapolation below the triple point
+        t_l = ts
+        t_tr = fs.triple_temperature(f)
+        if ts < t_tr:
+            t_l = min(max(t, t_tr + 1.0), fs.critical_temperature(f) - 5.0)
+        n.init = ("tank_liquid", p, t_l, 0.0)
         g = self.nodes[n.partner]
         g.init = ("pt", p, t) if t > ts + 0.05 else ("satvap", ts)
         n.wall_t = t

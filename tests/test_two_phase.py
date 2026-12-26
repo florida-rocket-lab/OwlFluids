@@ -170,3 +170,26 @@ def test_wet_dress_example_runs_cleanly():
     assert sim.read("TC-LINE") < 250.0
     assert 0.5 < sim.read("FM-LN2") < 1.5
     assert sim.solver_stats()["forced_steps"] == 0
+
+
+@pytest.mark.slow
+def test_vented_co2_bottle_freezes_at_its_triple_point_then_falls_to_ambient():
+    """Liquid CO2 vented to the atmosphere cools to its triple point (60 psig), holds there
+    while it freezes, then the dry ice sublimes down to 1 atm at -78.5 C."""
+    s = System("co2 vent")
+    s.add("K", "tank", fluid="LCO2", volume="20 L", fill=0.3, temperature="20 C")
+    s.add("V", "valve", cv=1.5, open_time="20 ms")
+    s.add("ATM", "boundary", fluid="co2")
+    s.connect("K.top", "V.in", length="0.3 m", diameter="8 mm")
+    s.connect("V.out", "ATM.port", length="0.3 m", diameter="8 mm")
+    sim = Simulation(s, step_budget=BUDGET)
+    sim.open("V")
+    seen = []
+    for _ in range(30):
+        sim.run(5.0)
+        seen.append(sim.pressure("K") / PSI - 14.7)
+    assert min(seen) < 1.0  # used to stall at about 61 psig
+    assert any(55 < p < 65 for p in seen)  # the triple-point plateau
+    assert sim.temperature("K.liquid") == pytest.approx(194.7, abs=2.0)
+    assert sim.mass("K") > 0.5  # dry ice left behind
+    assert sim.solver_stats()["forced_steps"] == 0

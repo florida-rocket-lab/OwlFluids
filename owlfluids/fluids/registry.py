@@ -10,9 +10,8 @@ Three runtime models keep property evaluation cheap:
 * ``table``: real-fluid lookup table on (density, internal energy) covering gas,
   liquid, supercritical and two-phase states (default for oxygen, methane,
   nitrogen, nitrous oxide, carbon dioxide, helium and air, so GOX/LOX and GN2/LN2
-  are the same fluid). Carbon dioxide has no liquid below its triple point (5.2 bar):
-  the table stops there, so liquid CO2 vented to the atmosphere flashes to cold vapor
-  and never forms dry ice.
+  are the same fluid). Below carbon dioxide's triple point (5.2 bar) its table holds
+  dry ice and vapor on the sublimation curve, so vented CO2 settles at -78.5 C at 1 atm.
 """
 
 from __future__ import annotations
@@ -238,6 +237,12 @@ class FluidSet:
         st = self._backend_state(FLUIDS[self.names[f]][0])
         st.update(CP.PQ_INPUTS, p, 0.0)
         return st.T()
+
+    def triple_temperature(self, f: int) -> float:
+        """Triple-point temperature: no liquid below it (0 for a fluid without tables)."""
+        if self.model[f] != MODEL_TABLE:
+            return 0.0
+        return float(self._backend_state(FLUIDS[self.names[f]][0]).Ttriple())
 
     def saturation_pressure(self, f: int, t: float) -> float:
         import CoolProp.CoolProp as CP

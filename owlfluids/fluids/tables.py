@@ -43,10 +43,20 @@ N_HEM = 24
 N_HEMX = 9
 N_SATPROP = S_HEM + N_HEMX * N_HEM
 
-TABLE_VERSION = 6
+TABLE_VERSION = 7
 P_MIN = 500.0  # Pa, lowest pressure the table must reach (vacuum-ish vent lines)
 P_MAX = 400e5  # Pa, about 5,800 psi, covers 3,000 psi with margin
 T_MAX = 500.0  # K
+
+# Fluids whose triple point sits above atmospheric pressure, so a vent or a vented
+# tank crosses it: below the triple point the condensed phase is a solid in
+# equilibrium with its vapor on the sublimation curve. ``t_low`` is the coldest
+# state the table holds; ``coef`` and ``exp`` give the sublimation pressure as
+# ln(p/p_t) = (T_t/T) * sum(a_i * (1 - T/T_t)**e_i) (Span & Wagner 1996 for CO2).
+SUBLIMATION = {
+    "CarbonDioxide": {"t_low": 140.0, "coef": (-14.740846, 2.4327015, -5.3061778), "exp": (1.0, 1.9, 2.9)},
+}
+N_T_SOLID = 120  # temperatures per density column below the triple point
 
 REFPROP_NAMES = {
     "Oxygen": "OXYGEN",
@@ -169,9 +179,18 @@ def build_table(coolprop_name: str, backend: str = "HEOS") -> dict[str, np.ndarr
         fine[2, k], fine[3, k] = st.rhomass(), st.umass()
     rho_l_f, u_l_f, rho_v_f, u_v_f = fine[0], fine[1], fine[2], fine[3]
 
-    t_sat = np.linspace(t_min, t_top, N_SAT)
+    solid = None
+    if coolprop_name in SUBLIMATION:
+        st.update(CP.QT_INPUTS, 0.0, t_min)
+        solid = _Sublimation(st, SUBLIMATION[coolprop_name], rho_l_f[0], _safe(st.viscosity, 1e-4))
+    t_lo = solid.t_low if solid else t_min
+    t_sat = np.linspace(t_lo, t_top, N_SAT)
     sat = np.zeros((N_SATPROP, N_SAT))
     for k, tk in enumerate(t_sat):
+        if solid and tk < solid.t_triple:
+            sat[:S_HEM, k] = solid.sat_row(tk)
+            continue
+        tk = max(tk, t_min)
         st.update(CP.QT_INPUTS, 0.0, tk)
         sat[S_PSAT, k] = st.p()
         sat[S_RHOL, k] = st.rhomass()
@@ -183,7 +202,7 @@ def build_table(coolprop_name: str, backend: str = "HEOS") -> dict[str, np.ndarr
         sat[S_MUV, k] = _safe(st.viscosity, 1e-5)
         sat[S_GAMV, k] = _safe(lambda: _k_s(st), 1.4)
 
-    _hem_rows(st, t_sat, sat)
+    _hem_rows(st, t_sat, sat, t_min)
 
     def sat_at(t):
         """Interpolated saturation state at T (generation only)."""
@@ -216,11 +235,17 @@ def build_table(coolprop_name: str, backend: str = "HEOS") -> dict[str, np.ndarr
 
     # ---- main table: sample each density column on T, then re-grid on u
     t_col = np.linspace(t_min, T_MAX, N_T_COLUMN)
-    cols = np.full((len(rhos), N_PROP + 1, N_T_COLUMN), np.nan)
+    if solid:
+        # below the triple point: solid and vapor on the sublimation curve, or vapor
+        t_col = np.concatenate([np.linspace(solid.t_low, solid.t_triple - 0.05, N_T_SOLID), t_col])
+    cols = np.full((len(rhos), N_PROP + 1, len(t_col)), np.nan)
     for i, rho in enumerate(rhos):
         for k, tk in enumerate(t_col):
             try:
-                cols[i, :, k] = props_at(rho, tk)
+                if solid and tk < solid.t_triple:
+                    cols[i, :, k] = solid.props(rho, tk, props_at)
+                else:
+                    cols[i, :, k] = props_at(rho, tk)
             except ValueError:
                 continue
         _fill_nans(cols[i])
@@ -324,7 +349,7 @@ def build_table(coolprop_name: str, backend: str = "HEOS") -> dict[str, np.ndarr
         "lgrid": np.array([u_l_lo, u_l_hi, rho_max]),
         "rho_l_of_u": rho_l_of_u,
         "sat": sat,
-        "sat_grid": np.array([t_min, t_top, t_crit, rho_crit]),
+        "sat_grid": np.array([t_lo, t_top, t_crit, rho_crit]),
         "molar_mass": np.array(st.molar_mass()),
         "backend": np.array(backend),
     }
@@ -396,9 +421,13 @@ def _gas_like(x, t, t_crit):
     return (x > 1.0) | ((x < 0.0) & (t >= t_crit))
 
 
-def _hem_rows(st, t_sat: np.ndarray, sat: np.ndarray) -> None:
+def _hem_rows(st, t_sat: np.ndarray, sat: np.ndarray, t_min: float) -> None:
     """Fill the HEM flux rows of ``sat``: a saturated mixture at each T and quality,
-    isentropic to r psat."""
+    isentropic to r psat.
+
+    Below the liquid's lowest temperature (solid and vapor under the triple point)
+    the flux is the coldest liquid row scaled like a gas, by p / sqrt(T).
+    """
     import CoolProp.CoolProp as CP
 
     q_hem = np.linspace(0.0, 1.0, N_HEM)  # sqrt(1 - r)
@@ -408,7 +437,10 @@ def _hem_rows(st, t_sat: np.ndarray, sat: np.ndarray) -> None:
         p_low = max(st.p_triple() * 1.05, P_MIN)
     except ValueError:
         pass
+    k0 = int(np.searchsorted(t_sat, t_min))
     for k, tk in enumerate(t_sat):
+        if k < k0:
+            continue
         st.update(CP.QT_INPUTS, 0.0, tk)
         ps, hl, sl = st.p(), st.hmass(), st.smass()
         st.update(CP.QT_INPUTS, 1.0, tk)
@@ -432,6 +464,77 @@ def _hem_rows(st, t_sat: np.ndarray, sat: np.ndarray) -> None:
             g = np.maximum.accumulate(g)
             row = S_HEM + ix * N_HEM
             sat[row:row + N_HEM, k] = np.interp(q_hem, q_f, g)
+    for k in range(min(k0, len(t_sat))):
+        scale = sat[S_PSAT, k] / sat[S_PSAT, k0] * np.sqrt(t_sat[k0] / t_sat[k])
+        sat[S_HEM:, k] = sat[S_HEM:, k0] * scale
+
+
+class _Sublimation:
+    """Solid-vapor equilibrium below the triple point (generation only).
+
+    The vapor is the equation of state's own gas below the triple point. The solid
+    takes the saturated liquid's triple-point density (dry ice is about 30 % denser,
+    which only changes the small volume the solid occupies), and its enthalpy follows
+    from Clausius-Clapeyron on the sublimation curve, so the latent heat matches the
+    sublimation pressure (CO2: 199 kJ/kg to melt at the triple point, 574 kJ/kg to
+    sublimate at 1 atm).
+    """
+
+    def __init__(self, st, spec, rho_s, mu_s):
+        self.st = st
+        self.t_triple = st.Ttriple()
+        self.p_triple = st.p_triple()
+        self.t_low = spec["t_low"]
+        self.coef = spec["coef"]
+        self.exp = spec["exp"]
+        self.rho_s = rho_s
+        self.mu_s = mu_s
+        self.r_gas = 8.314462618 / st.molar_mass()
+
+    def p_sub(self, t):
+        th = 1.0 - t / self.t_triple
+        terms = sum(a * th ** e for a, e in zip(self.coef, self.exp, strict=True))
+        return self.p_triple * np.exp(self.t_triple / t * terms)
+
+    def vapor(self, t):
+        """(p, rho, h, u, mu, k_s) of the saturated vapor at T."""
+        import CoolProp.CoolProp as CP
+        from scipy.optimize import brentq
+
+        st, p = self.st, self.p_sub(t)
+
+        def f(r):
+            st.update(CP.DmassT_INPUTS, r, t)
+            return st.p() - p
+
+        guess = p / (self.r_gas * t)
+        rho = brentq(f, 0.5 * guess, 2.0 * guess, xtol=1e-10 * guess)
+        st.update(CP.DmassT_INPUTS, rho, t)
+        return p, rho, st.hmass(), st.umass(), _safe(st.viscosity, 1e-5), _safe(lambda: _k_s(st), 1.3)
+
+    def solid_h(self, t, rho_v):
+        dt = 0.01
+        dpdt = (self.p_sub(t + dt) - self.p_sub(t - dt)) / (2.0 * dt)
+        return t * (1.0 / rho_v - 1.0 / self.rho_s) * dpdt
+
+    def sat_row(self, t):
+        """Saturation-table rows at T: the solid stands in for the liquid."""
+        p, rv, hv, _, muv, kv = self.vapor(t)
+        hs = hv - self.solid_h(t, rv)
+        row = np.zeros(S_HEM)
+        row[S_PSAT], row[S_RHOL], row[S_RHOV], row[S_HL], row[S_HV] = p, self.rho_s, rv, hs, hv
+        row[S_MUL], row[S_MUV], row[S_GAMV] = self.mu_s, muv, kv
+        return row
+
+    def props(self, rho, t, props_at):
+        """(P, T, x, gamma, mu, u) at density rho and T below the triple point."""
+        p, rv, hv, uv, muv, kv = self.vapor(t)
+        if rho <= rv:
+            return props_at(rho, t)
+        us = hv - self.solid_h(t, rv) - p / self.rho_s
+        x = (1.0 / rho - 1.0 / self.rho_s) / (1.0 / rv - 1.0 / self.rho_s)
+        x = max(x, 0.0)  # denser than the solid: solid (the liquid table takes these)
+        return p, t, x, kv, (1.0 - x) * self.mu_s + x * muv, us + x * (uv - us)
 
 
 def _fill_nans_2d(a: np.ndarray) -> None:
