@@ -74,6 +74,43 @@ def test_nitrogen_presses_an_empty_nitrous_tank_through_its_own_lines():
     assert sim.pressure("RT") > 100 * PSI
 
 
+@pytest.mark.slow
+def test_one_nitrous_tank_fills_chills_then_presses_with_nitrogen_in_one_run():
+    """A nitrous-only run tank (no pressurant) is filled from empty and chilled by venting, then
+    nitrogen presses it through a check valve and a relief tee: the nitrogen stays nitrogen in
+    its ullage, so the press is about as fast as on a tank set up with a nitrogen pressurant."""
+    s = _run_tank(fill=0)
+    s.add("N2", "tank", fluid="nitrogen", volume="66 L", pressure="2400 psig", temperature="20 C")
+    s.add("PV", "valve", cv=0.5, actuator="solenoid")
+    s.add("OR", "orifice", cda="10 mm2")
+    s.add("CV", "check_valve", cv=0.5)
+    s.add("T1", "tee")
+    s.add("RV", "relief_valve", cda="44 mm2", set_pressure="1070 psig")
+    s.add("RVA", "boundary", fluid="nitrogen")
+    s.connect("N2.bottom", "PV.in")
+    s.connect("PV.out", "OR.in")
+    s.connect("OR.out", "CV.in")
+    s.connect("CV.out", "T1.a")
+    s.connect("T1.b", "RV.in")
+    s.connect("RV.out", "RVA.port")
+    s.connect("T1.c", "RT.top")
+    sim = Simulation(s)
+    assert any("RT: nitrogen can be pushed into its nitrous" in w for w in sim.net.warnings)
+    sim.open("FV", "VV")
+    sim.run(30.0)
+    sim.close("FV")
+    sim.run(10.0)
+    sim.close("VV")
+    sim.run(1.0)
+    level, p0 = sim._level("RT"), sim.pressure("RT.top")
+    assert level > 0.1
+    sim.open("PV")
+    sim.run(3.0)
+    p3 = sim.pressure("RT.top")
+    assert p3 - p0 > 300 * PSI  # the nitrogen is not counted as nitrous vapor
+    assert sim._level("RT") == pytest.approx(level, abs=0.01)  # so it does not recondense into the liquid
+
+
 @pytest.mark.parametrize("fluid", ["water", "ethanol", "nitrous", "oxygen"])
 @pytest.mark.parametrize("pressurant", [None, "nitrogen"])
 def test_a_tank_of_any_fluid_can_start_empty(fluid, pressurant):
